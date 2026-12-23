@@ -1,0 +1,143 @@
+name: Upstream sync check
+
+# Weekly check of the upstream repository this fork came from.
+#
+# If upstream has commits that this fork's default branch does not have, the
+# workflow builds a branch that merges upstream in and opens a pull request for
+# review. It never merges into the default branch itself. If a pull request
+# cannot be opened (for example the merge conflicts), it opens an issue instead.
+#
+# Needs no repository secrets: it uses only the built-in GITHUB_TOKEN.
+
+on:
+  schedule:
+    - cron: "0 6 * * 1" # every Monday, 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: "a-ghorbani/pocketpal-ai"
+  UPSTREAM_BRANCH: "main"
+  SYNC_BRANCH: "upstream-sync"
+
+jobs:
+  upstream-sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out this fork's default branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+
+      - name: Compare with upstream
+        id: compare
+        run: |
+          set -euo pipefail
+          default_branch="${{ github.event.repository.default_branch }}"
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream "+refs/heads/${UPSTREAM_BRANCH}:refs/remotes/upstream/${UPSTREAM_BRANCH}"
+          upstream_sha="$(git rev-parse "upstream/${UPSTREAM_BRANCH}")"
+          behind="$(git rev-list --count "HEAD..upstream/${UPSTREAM_BRANCH}")"
+          echo "default_branch=${default_branch}" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=${upstream_sha}" >> "$GITHUB_OUTPUT"
+          echo "behind=${behind}" >> "$GITHUB_OUTPUT"
+          echo "Fork is ${behind} commit(s) behind ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} (${upstream_sha:0:7})"
+          if [ "${behind}" -eq 0 ]; then
+            echo "Nothing new upstream."
+            exit 0
+          fi
+          {
+            echo "${behind} new commit(s) in [\`${UPSTREAM_REPO}\`](https://github.com/${UPSTREAM_REPO}) that \`${default_branch}\` does not have yet."
+            echo
+            echo "Upstream tip: [\`${upstream_sha:0:7}\`](https://github.com/${UPSTREAM_REPO}/commit/${upstream_sha})"
+            echo
+            echo "### Commits"
+            echo
+            git log --no-merges --date=short --pretty=format:'- [`%h`](https://github.com/'"${UPSTREAM_REPO}"'/commit/%H) %s (%an, %ad)' "HEAD..upstream/${UPSTREAM_BRANCH}" | head -n 200
+            echo
+            if [ "${behind}" -gt 200 ]; then
+              echo "_Only the newest 200 of ${behind} commits are listed._"
+            fi
+          } > /tmp/changes.md
+          cat /tmp/changes.md
+
+      - name: Build the sync branch
+        id: sync
+        if: steps.compare.outputs.behind != '0'
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "${SYNC_BRANCH}" "origin/${{ steps.compare.outputs.default_branch }}"
+          if git merge --no-edit "upstream/${UPSTREAM_BRANCH}"; then
+            echo "conflict=false" >> "$GITHUB_OUTPUT"
+          else
+            git merge --abort || true
+            echo "conflict=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::Upstream does not merge cleanly into the default branch."
+          fi
+
+      - name: Push the sync branch
+        if: steps.compare.outputs.behind != '0' && steps.sync.outputs.conflict == 'false'
+        run: git push --force origin "HEAD:refs/heads/${SYNC_BRANCH}"
+
+      - name: Open or refresh the pull request
+        id: pr
+        if: steps.compare.outputs.behind != '0' && steps.sync.outputs.conflict == 'false'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BEHIND: ${{ steps.compare.outputs.behind }}
+          DEFAULT_BRANCH: ${{ steps.compare.outputs.default_branch }}
+        run: |
+          set -euo pipefail
+          title="Upstream sync: ${BEHIND} new commit(s) from ${UPSTREAM_REPO}"
+          existing="$(gh api "repos/${GITHUB_REPOSITORY}/pulls?state=open&head=${GITHUB_REPOSITORY_OWNER}:${SYNC_BRANCH}" --jq '.[0].number // empty')"
+          if [ -n "${existing}" ]; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/pulls/${existing}" \
+              -f title="${title}" -F body=@/tmp/changes.md --jq '.html_url'
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/pulls" \
+              -f title="${title}" \
+              -f head="${SYNC_BRANCH}" \
+              -f base="${DEFAULT_BRANCH}" \
+              -F body=@/tmp/changes.md --jq '.html_url'
+          fi
+
+      - name: Open or refresh an issue instead
+        if: steps.compare.outputs.behind != '0' && (steps.sync.outputs.conflict == 'true' || steps.pr.outcome == 'failure')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BEHIND: ${{ steps.compare.outputs.behind }}
+          DEFAULT_BRANCH: ${{ steps.compare.outputs.default_branch }}
+          CONFLICT: ${{ steps.sync.outputs.conflict }}
+        run: |
+          set -euo pipefail
+          if [ "${CONFLICT}" = "true" ]; then
+            reason="Upstream does not merge cleanly into \`${DEFAULT_BRANCH}\`, so no pull request was opened. Merge \`${UPSTREAM_REPO}\` by hand and resolve the conflicts."
+          else
+            reason="GitHub Actions could not open a pull request, so this issue lists the changes instead. If pull requests from Actions are blocked, enable Settings > Actions > General > Workflow permissions > \"Allow GitHub Actions to create and approve pull requests\"."
+          fi
+          title="Upstream update available: ${BEHIND} new commit(s) from ${UPSTREAM_REPO}"
+          {
+            echo "${reason}"
+            echo
+            cat /tmp/changes.md
+          } > /tmp/issue.md
+          existing="$(gh api "repos/${GITHUB_REPOSITORY}/issues?state=open&per_page=100" --jq '[.[] | select(.pull_request == null) | select(.title | startswith("Upstream update available"))][0].number // empty')"
+          if [ -n "${existing}" ]; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/${existing}" \
+              -f title="${title}" -F body=@/tmp/issue.md --jq '.html_url'
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues" \
+              -f title="${title}" -F body=@/tmp/issue.md --jq '.html_url'
+          fi
